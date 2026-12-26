@@ -1,0 +1,6 @@
+# Enforce SHA-pinned GitHub Actions; Dependabot (.github/dependabot.yml) keeps pins current.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin

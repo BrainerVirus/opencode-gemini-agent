@@ -1,6 +1,7 @@
 import { AcpClient } from "./acp-client.js";
 import { loadPluginConfig } from "./config.js";
 import { resolveAuthMethodId } from "./protocol.js";
+import { getPluginVersion } from "./version.js";
 
 /**
  * Standalone sign-in helper invoked by OpenCode's `command` integration method.
@@ -11,7 +12,7 @@ async function main(): Promise<void> {
   const config = loadPluginConfig();
   const client = new AcpClient({
     config,
-    version: "0.1.0",
+    version: getPluginVersion(),
   });
 
   const timeout = AbortSignal.timeout(5 * 60_000);

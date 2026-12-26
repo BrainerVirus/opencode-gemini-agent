@@ -21,8 +21,9 @@ import type {
   PluginConfig,
 } from "./types.js";
 import { formatUsageSummary, USAGE_RPC } from "./usage.js";
+import { getPluginVersion } from "./version.js";
 
-const PLUGIN_VERSION = "0.1.0";
+const PLUGIN_VERSION = getPluginVersion();
 const CATALOG_STORAGE_KEY = "catalog/v1";
 const MODEL_PACKAGE = `aisdk:${new URL("./model.js", import.meta.url).href}`;
 const LOGIN_SCRIPT = fileURLToPath(new URL("./login.js", import.meta.url));
