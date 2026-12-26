@@ -68,7 +68,7 @@ jobs:
             --title "chore(release): sync manifests to v${VERSION}" \
             --body "Automated post-release manifest alignment. Sets package.json and CHANGELOG.md to the released ${VERSION}." \
             --base main --head "${BRANCH}"
-          gh pr merge --auto --squash --delete-branch
+          gh pr merge --auto --squash --delete-branch || gh pr merge --squash --delete-branch
 
   verify-publish:
     needs: release

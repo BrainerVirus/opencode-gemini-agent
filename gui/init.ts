@@ -511,13 +511,16 @@ export default plugin.defineWindow((ctx) => {
       }),
   });
 
-  // Push-driven updates (zero polling timers).
+  // Push-driven updates (zero polling timers; 0% CPU when idle).
   if (typeof Server.OnEvent === "function") {
     Server.OnEvent(`rpc.${RPC_ID}.updated`, { allServers: true }).Connect(() => {
       refresh(false);
     });
+    Server.OnEvent(`${RPC_ID}.updated`, { allServers: true }).Connect(() => {
+      refresh(false);
+    });
     Server.OnEvent("session.updated", { allServers: true }).Connect(() => {
-      if (state.activeSubagentCount > 0) refresh(false);
+      refresh(false);
     });
   }
 
