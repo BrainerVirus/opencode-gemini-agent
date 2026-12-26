@@ -1,6 +1,6 @@
 # AGENTS.md
 
-OpenCode V2 plugin (`@brainervirus/opencode-gemini-agent`) that drives Google's unmodified Antigravity CLI (`agy acp`) over ACP with T3 Code optimizations and strict Section 6 ToS compliance.
+OpenCode V2 plugin (`opencode-gemini-agent`) that drives Google's unmodified Antigravity CLI (`agy acp`) over ACP with T3 Code optimizations and strict Section 6 ToS compliance.
 
 Layout: `src/` = runtime plugin & ACP client (product, release-gated). `scripts/` = build/CI/release tooling (not published). `tests/` = unit test suite run by `bun run check`. `docs/` = ToS compliance and architecture references.
 

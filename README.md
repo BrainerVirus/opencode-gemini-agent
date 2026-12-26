@@ -1,4 +1,4 @@
-# @brainervirus/opencode-gemini-agent
+# opencode-gemini-agent
 
 A ToS-compliant **Gemini Agent** plugin for **OpenCode V2** that runs Google's unmodified Antigravity CLI (`agy acp`) over the official [Agent Client Protocol (ACP)](https://antigravity.google/docs/ide/extensions/acp/), baking in the same compliance boundaries and Google-dev optimizations used in [T3 Code](https://github.com/pingdotgg/t3code).
 
@@ -45,7 +45,7 @@ Add to `~/.config/opencode/opencode.json`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["@brainervirus/opencode-gemini-agent"]
+  "plugins": ["opencode-gemini-agent"]
 }
 ```
 
@@ -76,7 +76,7 @@ Pass options either inline in `opencode.json` or in `~/.config/opencode/opencode
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "@brainervirus/opencode-gemini-agent",
+      "package": "opencode-gemini-agent",
       "options": {
         "enableProvider": true,
         "enableTool": true,

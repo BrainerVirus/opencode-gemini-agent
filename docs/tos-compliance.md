@@ -1,6 +1,6 @@
 # Google Antigravity Terms of Service Compliance
 
-This document explains **why** `@brainervirus/opencode-gemini-agent` is architected the way it is, and maps every clause of Google's published policies to the exact implementation in this repository.
+This document explains **why** `opencode-gemini-agent` is architected the way it is, and maps every clause of Google's published policies to the exact implementation in this repository.
 
 > **Honest disclaimer:** This plugin is an independent open-source project and is not affiliated with or endorsed by Google. It is engineered conservatively around Google's published December 2026 terms and T3 Code's documented ACP architecture, but automated enforcement and policies remain controlled by Google and can change. Always review the official pages linked below.
 
@@ -41,7 +41,7 @@ Section 6 of the Google Antigravity Additional Terms of Service draws two explic
 
 ## Comparison: Proxy Plugins vs. `opencode-gemini-agent`
 
-| Behavior | Typical banned / proxy plugin | `@brainervirus/opencode-gemini-agent` |
+| Behavior | Typical banned / proxy plugin | `opencode-gemini-agent` |
 | --- | --- | --- |
 | Built-in `agy` tools (`edit_file`, `run_command`, etc.) | Forbidden via injected prompt + rejected in `request_permission` | **Kept 100% enabled**; Antigravity executes its own loop |
 | OpenCode tools | Substituted as mandatory MCP loop replacing `agy` tools | Never substituted; `gemini_agent` tool delegates to `agy` instead |

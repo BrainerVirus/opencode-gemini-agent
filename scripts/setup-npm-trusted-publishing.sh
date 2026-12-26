@@ -10,7 +10,7 @@
 #   NPM_OTP=123456 ./scripts/setup-npm-trusted-publishing.sh
 set -euo pipefail
 
-PACKAGE="${PACKAGE:-@brainervirus/opencode-gemini-agent}"
+PACKAGE="${PACKAGE:-opencode-gemini-agent}"
 REPO="${REPO:-BrainerVirus/opencode-gemini-agent}"
 WORKFLOW="${WORKFLOW:-release.yml}"
 
