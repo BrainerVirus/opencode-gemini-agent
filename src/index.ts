@@ -202,6 +202,50 @@ function isSchemaOrValidationError(error: unknown): boolean {
   return /validation|schema|zod|unrecognized|unknown key|invalid_type|typeerror/i.test(label);
 }
 
+function extractPromptEventText(raw: unknown): string {
+  if (typeof raw === "string") return raw.trim();
+  if (!raw || typeof raw !== "object") return "";
+  const rec = raw as Record<string, unknown>;
+  for (const key of ["text", "content", "message"]) {
+    if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim();
+  }
+  if (Array.isArray(rec.parts)) {
+    const texts: string[] = [];
+    for (const part of rec.parts) {
+      if (part && typeof part === "object") {
+        const p = part as Record<string, unknown>;
+        if (p.type === "text" && typeof p.text === "string" && p.text.trim()) {
+          texts.push(p.text.trim());
+        }
+      }
+    }
+    if (texts.length > 0) return texts.join("\n");
+  }
+  return "";
+}
+
+async function readPendingSteerText(
+  inboxApi: { list: (input: { sessionID: string }) => Promise<any> },
+  sessionID: string,
+  inboxID?: string,
+): Promise<string> {
+  try {
+    const listed = await inboxApi.list({ sessionID });
+    const items: any[] = Array.isArray(listed?.data)
+      ? listed.data
+      : Array.isArray(listed)
+        ? listed
+        : [];
+    const target = inboxID
+      ? items.find((item) => item?.id === inboxID || item?.inboxID === inboxID)
+      : [...items].reverse().find((item) => item?.delivery !== "queue");
+    if (!target) return "";
+    return extractPromptEventText(target.prompt ?? target.data ?? target);
+  } catch {
+    return "";
+  }
+}
+
 function getOrCreateRuntime(ctx: any, config: PluginConfig): GeminiAgentRuntime {
   const globalStore = globalThis as Record<symbol, GeminiAgentRuntime | undefined>;
   let runtime = globalStore[RUNTIME_SYMBOL];
@@ -310,6 +354,18 @@ export default Plugin.define({
         },
         providerScope,
       );
+
+      // Forward mid-turn steering messages immediately into running `agy acp` sessions.
+      await ctx.session
+        .hook("prompt", (event: any) => {
+          const sessionID = typeof event?.sessionID === "string" ? event.sessionID : "";
+          const delivery = typeof event?.delivery === "string" ? event.delivery : "steer";
+          if (!sessionID || delivery === "queue" || !runtime.isSessionInFlight(sessionID)) return;
+          const text = extractPromptEventText(event?.prompt);
+          if (!text) return;
+          void runtime.steerActiveSession(sessionID, { text }).catch(() => {});
+        })
+        .catch(() => {});
     }
 
     // 3. Register OpenCode usage RPC (`provider-usage.gemini-agent`) & live activity RPC (`gemini-agent-activity`)
@@ -526,15 +582,49 @@ export default Plugin.define({
             });
           },
         });
+
+        editor.add({
+          name: "steer",
+          description: "Send a mid-turn steering note into an active Gemini Agent turn",
+          execute: async ({
+            sessionID,
+            prompt,
+          }: {
+            sessionID: string;
+            prompt: { text?: string };
+          }) => {
+            const text = (prompt?.text ?? "").trim();
+            if (!text) {
+              await ctx.session.synthetic({
+                sessionID,
+                text: "Usage: `/steer <mid-turn guidance for active Gemini Agent turn>`",
+              });
+              return;
+            }
+            const steered = await runtime.steerActiveSession(sessionID, { text });
+            await ctx.session.synthetic({
+              sessionID,
+              text: steered
+                ? "Sent steering message to the active Antigravity turn."
+                : "No active Antigravity turn is currently running in this session (or it is awaiting input).",
+            });
+          },
+        });
       });
     }
 
-    // 6. Subscribe to OpenCode lifecycle events
+    // 6. Subscribe to OpenCode lifecycle & inbox events
     const abortEvents = new AbortController();
     if (typeof ctx.event?.subscribe === "function") {
       void (async () => {
         const stream = ctx.event.subscribe({
-          types: ["session.deleted", "credential.updated", "credential.switched"],
+          types: [
+            "session.deleted",
+            "credential.updated",
+            "credential.switched",
+            "session.inbox.enqueued",
+            "session.inbox.delivery.changed",
+          ],
           signal: abortEvents.signal,
         });
         for await (const event of stream) {
@@ -544,6 +634,29 @@ export default Plugin.define({
               await runtime.deleteSession(id);
               await runtime.deleteSession(`tool:${id}`);
               await runtime.deleteSession(`cmd:${id}`);
+            }
+          } else if (
+            event.type === "session.inbox.enqueued" ||
+            event.type === "session.inbox.delivery.changed"
+          ) {
+            const sessionID = typeof event.data?.sessionID === "string" ? event.data.sessionID : "";
+            const delivery =
+              typeof event.data?.delivery === "string" ? event.data.delivery : "steer";
+            if (!sessionID || delivery !== "steer" || !runtime.isSessionInFlight(sessionID)) {
+              continue;
+            }
+            const inboxID =
+              typeof event.data?.inboxID === "string"
+                ? event.data.inboxID
+                : typeof event.data?.id === "string"
+                  ? event.data.id
+                  : undefined;
+            let text = extractPromptEventText(event.data?.prompt ?? event.data);
+            if (!text && typeof ctx.session?.inbox?.list === "function") {
+              text = await readPendingSteerText(ctx.session.inbox, sessionID, inboxID);
+            }
+            if (text) {
+              void runtime.steerActiveSession(sessionID, { text, inboxID }).catch(() => {});
             }
           } else if (
             (event.type === "credential.updated" || event.type === "credential.switched") &&

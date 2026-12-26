@@ -177,8 +177,12 @@ export function buildAgyAcpArgs(input: {
   readonly profileDir?: string;
   readonly disableTelemetry?: boolean;
   readonly sandbox?: boolean;
+  readonly processPerSession?: boolean;
 }): string[] {
   const args = ["acp"];
+  if (input.processPerSession !== false) {
+    args.push("--process-per-session");
+  }
   if (input.isolatedProfile && input.profileDir) {
     args.push("--gemini-dir", input.profileDir, "--app-data-dir", "antigravity-acp");
   }

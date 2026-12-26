@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import {
+  buildAgyAcpArgs,
   buildAgyEnvironment,
   filterDuplicateMcpServers,
   prepareIsolatedProfile,
@@ -10,6 +11,10 @@ import {
 } from "../src/env.js";
 
 describe("environment hygiene & isolated profile (T3 Code parity)", () => {
+  test("passes --process-per-session by default to isolate concurrent ACP sessions (T3 #43012)", () => {
+    expect(buildAgyAcpArgs({ isolatedProfile: false })).toEqual(["acp", "--process-per-session"]);
+    expect(buildAgyAcpArgs({ isolatedProfile: false, processPerSession: false })).toEqual(["acp"]);
+  });
   test("strips conflicting ambient Google/Electron env vars and sets AGY_CLI_DISABLE_AUTO_UPDATE=true", () => {
     const env = buildAgyEnvironment({
       authMethod: "oauth-personal",

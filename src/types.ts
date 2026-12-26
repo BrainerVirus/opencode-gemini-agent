@@ -36,6 +36,8 @@ export interface PluginConfig {
   readonly disableTelemetry: boolean;
   /** Pass `--sandbox` to `agy acp`. */
   readonly sandbox: boolean;
+  /** Pass `--process-per-session` to `agy acp` so concurrent threads never cross-cancel each other. */
+  readonly processPerSession: boolean;
   /** Authentication method passed to ACP `authenticate` when needed. */
   readonly authMethod: AntigravityAuthMethod;
 }

@@ -102,6 +102,7 @@ export class AcpClient {
       profileDir,
       disableTelemetry: this.#config.disableTelemetry,
       sandbox: this.#config.sandbox,
+      processPerSession: this.#config.processPerSession,
     });
     const env = buildAgyEnvironment({
       authMethod: this.#config.authMethod,

@@ -405,4 +405,137 @@ describe("GeminiAgentRuntime ToS compliance & T3 Code behaviors", () => {
     const activity = runtime.activity.read("oc-flush");
     expect(activity.sessions[0]?.plan[0]?.content).toBe("Check security");
   });
+
+  test("steers an active turn mid-flight via concurrent session/prompt and deduplicates post-turn replay", async () => {
+    let resolveFirst!: (val: Record<string, unknown>) => void;
+    const prompts: string[] = [];
+    const { fake } = createFakeAcpClient({
+      onPrompt: async (params) => {
+        const blocks = (params.prompt as Array<{ text?: string }>) ?? [];
+        const text = blocks.map((b) => b.text ?? "").join("");
+        prompts.push(text);
+        if (prompts.length === 1) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        // Concurrent steer accepted immediately
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "1.2.0",
+      createClient: () => fake,
+    });
+
+    const firstTurn = runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-steer",
+      directory: "/tmp",
+      model: "gemini-4-neon",
+      prompt: [{ role: "user", content: "Refactor auth" }],
+      emit: () => {},
+    });
+
+    // Wait until first turn is in-flight
+    await new Promise((r) => setTimeout(r, 15));
+    expect(runtime.isSessionInFlight("oc-steer")).toBe(true);
+
+    const steered = await runtime.steerActiveSession("oc-steer", {
+      text: "Skip legacy middleware",
+      inboxID: "inb-1",
+    });
+    expect(steered).toBe(true);
+    expect(prompts).toEqual(["Refactor auth", "Skip legacy middleware"]);
+
+    resolveFirst({ stopReason: "end_turn" });
+    await firstTurn;
+
+    // When OpenCode delivers that same pending inbox message after Turn 1, do not replay it to agy.
+    const secondEmitted: Array<Record<string, unknown>> = [];
+    await runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-steer",
+      directory: "/tmp",
+      model: "gemini-4-neon",
+      prompt: [
+        { role: "user", content: "Refactor auth" },
+        { role: "assistant", content: "Done" },
+        { role: "user", content: "Skip legacy middleware" },
+      ],
+      emit: (part) => secondEmitted.push(part),
+    });
+
+    expect(prompts.length).toBe(2);
+    expect(
+      secondEmitted
+        .filter((p) => p.type === "text-delta")
+        .map((p) => p.delta)
+        .join(""),
+    ).toContain("Delivered mid-turn above");
+  });
+
+  test("retries mid-turn steer once on transient permission race (T3 #52877) and preserves background listener between turns (T3 #30082)", async () => {
+    let resolveFirst!: (val: Record<string, unknown>) => void;
+    let steerAttempts = 0;
+    const { fake } = createFakeAcpClient({
+      onPrompt: async (params) => {
+        const blocks = (params.prompt as Array<{ text?: string }>) ?? [];
+        const text = blocks.map((b) => b.text ?? "").join("");
+        if (text === "Long job") {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        steerAttempts++;
+        if (steerAttempts === 1) {
+          throw new AcpRpcError({
+            code: -32600,
+            message:
+              "Can't add this prompt to session: the running prompt is waiting for a permission or question answer",
+          });
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "1.2.0",
+      createClient: () => fake,
+    });
+
+    const firstTurn = runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-t3",
+      directory: "/tmp",
+      model: "gemini-4-neon",
+      prompt: [{ role: "user", content: "Long job" }],
+      emit: () => {},
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    const steered = await runtime.steerActiveSession("oc-t3", {
+      text: "Check edge cases",
+      inboxID: "inb-retry",
+    });
+    expect(steered).toBe(true);
+    expect(steerAttempts).toBe(2);
+
+    resolveFirst({ stopReason: "end_turn" });
+    await firstTurn;
+
+    // Between turns, the persistent listener stays attached so background plan/subagent updates still land!
+    const listener = fake.listeners.get("agy-sess-1");
+    expect(listener).toBeDefined();
+    listener?.onUpdate({
+      sessionUpdate: "plan",
+      entries: [{ content: "Background subagent finished", status: "completed" }],
+    });
+    expect(runtime.activity.read("oc-t3").sessions[0]?.plan[0]?.content).toBe(
+      "Background subagent finished",
+    );
+  });
 });

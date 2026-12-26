@@ -30,6 +30,7 @@ export const DEFAULT_CONFIG: PluginConfig = {
   eagerMcpServers: [],
   disableTelemetry: false,
   sandbox: false,
+  processPerSession: true,
   authMethod: "oauth-personal",
 };
 
@@ -115,6 +116,10 @@ export function loadPluginConfig(options?: unknown, homeDir = os.homedir()): Plu
         ? merged.disableTelemetry
         : DEFAULT_CONFIG.disableTelemetry,
     sandbox: typeof merged.sandbox === "boolean" ? merged.sandbox : DEFAULT_CONFIG.sandbox,
+    processPerSession:
+      typeof merged.processPerSession === "boolean"
+        ? merged.processPerSession
+        : DEFAULT_CONFIG.processPerSession,
     authMethod: parseAuthMethod(merged.authMethod),
   };
 }

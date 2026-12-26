@@ -40,6 +40,9 @@ import { formatUsageSummary, UsageReader } from "./usage.js";
 
 const IDLE_SHUTDOWN_MS = 5 * 60_000;
 const CANCEL_SETTLE_MS = 10_000;
+const RESUME_TIMEOUT_MS = 15_000;
+const STEER_RETRY_DELAY_MS = 600;
+const TRANSIENT_STEER_RACE_RE = /waiting for a permission|question answer|permission/i;
 
 export interface HostBridge {
   readonly assertPermission?: (input: {
@@ -95,10 +98,25 @@ export interface DelegatedTaskResult {
   readonly quotaNotice?: string;
 }
 
+interface ActiveTurnCallbacks {
+  readonly openCodeSessionID?: string;
+  readonly agent?: string;
+  readonly onText: (delta: string) => void;
+  readonly onReasoning: (delta: string) => void;
+  readonly onToolCall: (tool: NormalizedToolCall) => void;
+  appendCombinedText: (delta: string) => void;
+}
+
 interface SessionState {
   agySessionId: string;
+  trackingId: string;
   directory: string;
   live: boolean;
+  inFlight?: boolean;
+  awaitingPermission?: boolean;
+  activeTurn?: ActiveTurnCallbacks;
+  steeredTexts?: Set<string>;
+  steeredInboxIds?: Set<string>;
   modes?: AcpSessionModeState;
   lastModel?: string;
   lastThought?: string;
@@ -175,6 +193,93 @@ export class GeminiAgentRuntime {
     this.#host = host;
   }
 
+  isSessionInFlight(sessionKey: string): boolean {
+    const state = this.#sessions.get(sessionKey);
+    return Boolean(state?.live && state.inFlight);
+  }
+
+  /**
+   * Steers a currently running Antigravity ACP turn mid-flight by sending a concurrent
+   * `session/prompt` (the same ACP steering pattern used by T3 Code).
+   * - Skips safely if `agy` is currently awaiting a permission/question response.
+   * - Never fails or wedges the active turn if `agy` declines the concurrent prompt.
+   * - Deduplicates the steered message so OpenCode's post-turn inbox delivery won't replay it.
+   */
+  async steerActiveSession(
+    sessionKey: string,
+    input: { readonly text: string; readonly inboxID?: string },
+  ): Promise<boolean> {
+    const text = input.text.trim();
+    if (!text) return false;
+    const state = this.#sessions.get(sessionKey);
+    const client = this.#client;
+    if (!state?.live || !state.inFlight || state.awaitingPermission || !client?.running) {
+      return false;
+    }
+
+    if (input.inboxID && state.steeredInboxIds?.has(input.inboxID)) {
+      return false;
+    }
+
+    const key = normalizeSteerKey(text);
+    state.steeredTexts ??= new Set();
+    state.steeredInboxIds ??= new Set();
+    if (state.steeredTexts.has(key)) return false;
+
+    state.steeredTexts.add(key);
+    if (input.inboxID) state.steeredInboxIds.add(input.inboxID);
+
+    const rollback = () => {
+      state.steeredTexts?.delete(key);
+      if (input.inboxID) state.steeredInboxIds?.delete(input.inboxID);
+    };
+
+    const dispatchOnce = async (): Promise<"accepted" | "pending" | { rejected: string }> => {
+      if (!state.live || !state.inFlight || state.awaitingPermission || !client.running) {
+        return { rejected: "inactive" };
+      }
+      const steerRequest = client.request("session/prompt", {
+        sessionId: state.agySessionId,
+        prompt: [{ type: "text", text }],
+      });
+
+      // Wait briefly to catch immediate ACP steer rejections (e.g. awaiting permission)
+      // without blocking until the merged turn completes (avoids T3 Code's unresolved-steer hang).
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        steerRequest.then(
+          () => "accepted" as const,
+          (error: unknown) => ({
+            rejected: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+        new Promise<"pending">((resolve) => {
+          timer = setTimeout(() => resolve("pending"), 350);
+          timer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(timer));
+
+      if (outcome === "pending") {
+        void steerRequest.catch(() => rollback());
+      }
+      return outcome;
+    };
+
+    let outcome = await dispatchOnce();
+    // T3 Code #52877: auto-approved subagent permissions can briefly reject a mid-turn steer;
+    // retry once after a short delay while still in-flight without failing the active turn.
+    if (typeof outcome === "object" && TRANSIENT_STEER_RACE_RE.test(outcome.rejected)) {
+      await delay(STEER_RETRY_DELAY_MS);
+      outcome = await dispatchOnce();
+    }
+
+    if (typeof outcome === "object") {
+      rollback();
+      return false;
+    }
+    return true;
+  }
+
   onCatalogUpdate(listener: (models: CatalogModelEntry[]) => void): () => void {
     this.#catalogListeners.add(listener);
     return () => this.#catalogListeners.delete(listener);
@@ -231,32 +336,48 @@ export class GeminiAgentRuntime {
     this.#activeTurns++;
 
     try {
-      const { result, usedTokens } = await this.#withSessionLock(sessionKey, async () => {
-        const client = await this.#ensureClient(directory);
-        const { state, isFresh } = await this.#acquireSession(client, sessionKey, directory);
-        await this.#applySessionConfig(client, state, {
-          model: request.model,
-          thoughtLevel: request.thoughtLevel,
-          mode: this.activeMode,
-        });
+      const { result, usedTokens, alreadySteered } = await this.#withSessionLock(
+        sessionKey,
+        async () => {
+          const existing = this.#sessions.get(sessionKey);
+          const latest = latestUserBlocks(messages);
+          const singleText = extractSingleTextBlock(latest);
+          if (singleText && existing?.steeredTexts?.delete(normalizeSteerKey(singleText))) {
+            return {
+              result: { stopReason: "end_turn" },
+              usedTokens: existing.usedTokens,
+              alreadySteered: true,
+            };
+          }
 
-        const blocks = isFresh ? buildFreshSessionBlocks(messages) : latestUserBlocks(messages);
-        const turnResult = await this.#executeAcpTurn({
-          client,
-          state,
-          blocks,
-          openCodeSessionID: request.sessionID,
-          agent: request.agent,
-          modelId: request.model,
-          signal: request.signal,
-          onText: (delta) => stream.text(delta),
-          onReasoning: (delta) => stream.reasoning(delta),
-          onToolCall: (tool) => stream.nativeTool(tool),
-        });
-        return { result: turnResult, usedTokens: state.usedTokens };
-      });
+          const client = await this.#ensureClient(directory);
+          const { state, isFresh } = await this.#acquireSession(client, sessionKey, directory);
+          await this.#applySessionConfig(client, state, {
+            model: request.model,
+            thoughtLevel: request.thoughtLevel,
+            mode: this.activeMode,
+          });
 
-      if (result.quotaNotice) {
+          const blocks = isFresh ? buildFreshSessionBlocks(messages) : latest;
+          const turnResult = await this.#executeAcpTurn({
+            client,
+            state,
+            blocks,
+            openCodeSessionID: request.sessionID,
+            agent: request.agent,
+            modelId: request.model,
+            signal: request.signal,
+            onText: (delta) => stream.text(delta),
+            onReasoning: (delta) => stream.reasoning(delta),
+            onToolCall: (tool) => stream.nativeTool(tool),
+          });
+          return { result: turnResult, usedTokens: state.usedTokens, alreadySteered: false };
+        },
+      );
+
+      if (alreadySteered) {
+        stream.text("Delivered mid-turn above.");
+      } else if (result.quotaNotice) {
         stream.text(`\n\n${result.quotaNotice}`);
       }
 
@@ -405,6 +526,15 @@ export class GeminiAgentRuntime {
         await client.request("authenticate", { methodId });
         return await client.request<AcpSessionResult>("session/new", params);
       }
+      // If an invalid/unreachable forwarded MCP server causes `session/new` to fail with -32602,
+      // gracefully retry without forwarded MCP servers so chat is never blocked.
+      if (mcpServers.length > 0 && error instanceof AcpRpcError && error.code === -32602) {
+        return await client.request<AcpSessionResult>("session/new", {
+          cwd,
+          mcpServers: [],
+          ...(meta ? { _meta: meta } : {}),
+        });
+      }
       throw error;
     }
   }
@@ -422,6 +552,7 @@ export class GeminiAgentRuntime {
       if (saved && typeof saved.agySessionId === "string") {
         state = {
           agySessionId: saved.agySessionId,
+          trackingId: sessionKey,
           directory: saved.directory || directory,
           live: false,
         };
@@ -430,6 +561,7 @@ export class GeminiAgentRuntime {
     }
 
     if (state?.live && state.directory === directory) {
+      this.#attachSessionListener(client, state);
       return { state, isFresh: false };
     }
 
@@ -440,19 +572,25 @@ export class GeminiAgentRuntime {
     });
 
     // T3 Code pattern: prefer `session/resume` so Antigravity continues natively without history replay.
+    // Bounded by RESUME_TIMEOUT_MS so a wedged SQLite WAITING row (T3 Code #28354) falls back cleanly.
     if (state && !state.live) {
       try {
-        const resumed = await client.request<AcpSessionResult>("session/resume", {
-          sessionId: state.agySessionId,
-          cwd: directory,
-          mcpServers,
-          ...(meta ? { _meta: meta } : {}),
-        });
+        const resumed = await rejectAfterTimeout(
+          client.request<AcpSessionResult>("session/resume", {
+            sessionId: state.agySessionId,
+            cwd: directory,
+            mcpServers,
+            ...(meta ? { _meta: meta } : {}),
+          }),
+          RESUME_TIMEOUT_MS,
+          "session/resume timed out",
+        );
         invalidateSessionState(state);
         state.directory = directory;
         state.live = true;
         state.modes = resumed.modes;
         this.#observeSessionCatalog(resumed);
+        this.#attachSessionListener(client, state);
         return { state, isFresh: false };
       } catch {
         // Fall through to creating a fresh ACP session if the saved ID cannot be resumed.
@@ -464,11 +602,13 @@ export class GeminiAgentRuntime {
     this.#observeSessionCatalog(created);
     const freshState: SessionState = {
       agySessionId: created.sessionId,
+      trackingId: sessionKey,
       directory,
       live: true,
       modes: created.modes,
     };
     this.#sessions.set(sessionKey, freshState);
+    this.#attachSessionListener(client, freshState);
     await this.#host.storage
       ?.set(storageKey(sessionKey), { agySessionId: created.sessionId, directory })
       .catch(() => {});
@@ -551,6 +691,78 @@ export class GeminiAgentRuntime {
     }
   }
 
+  /**
+   * Keeps a persistent listener attached for the lifetime of the live ACP session so
+   * background subagent updates, plan edits, and usage updates arriving between parent
+   * turns (T3 Code #30082) are never silently dropped.
+   */
+  #attachSessionListener(client: AcpClient, state: SessionState): void {
+    if (client.listeners.has(state.agySessionId)) return;
+    client.listeners.set(state.agySessionId, {
+      onUpdate: (update: AcpSessionUpdate) => {
+        if (update.sessionUpdate === "usage_update" && typeof update.used === "number") {
+          state.usedTokens = update.used;
+          return;
+        }
+        if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
+          this.activity.observePlan(state.trackingId, update.entries);
+          return;
+        }
+        if (update.sessionUpdate === "current_mode_update") {
+          const modeId = update.currentModeId ?? update.modeId;
+          if (typeof modeId === "string" && modeId.trim()) {
+            state.lastMode = modeId.trim();
+            this.activity.observeMode(state.trackingId, state.lastMode);
+          }
+          return;
+        }
+        if (update.sessionUpdate === "config_options_update" && update.configOptions) {
+          const models = parseModelCatalog(
+            { configOptions: update.configOptions },
+            { geminiOnly: this.config.geminiOnly },
+          );
+          if (models.length > 0) this.#publishCatalog(models);
+          return;
+        }
+        if (update.sessionUpdate === "agent_message_chunk") {
+          const content = update.content as { type?: string; text?: string } | undefined;
+          if (content?.type === "text" && typeof content.text === "string") {
+            state.activeTurn?.appendCombinedText(content.text);
+            state.activeTurn?.onText(content.text);
+          }
+          return;
+        }
+        if (update.sessionUpdate === "agent_thought_chunk") {
+          const content = update.content as { type?: string; text?: string } | undefined;
+          if (content?.type === "text" && typeof content.text === "string") {
+            state.activeTurn?.onReasoning(content.text);
+          }
+          return;
+        }
+        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+          const normalized = normalizeToolCallUpdate(update);
+          this.activity.observeToolCall(state.trackingId, normalized, update);
+          state.activeTurn?.onToolCall(normalized);
+        }
+      },
+      onPermission: async (req: AcpPermissionRequest) => {
+        state.awaitingPermission = true;
+        try {
+          return await this.#handlePermission(
+            req,
+            state.activeTurn?.openCodeSessionID,
+            state.activeTurn?.agent,
+          );
+        } finally {
+          state.awaitingPermission = false;
+        }
+      },
+      onExit: () => {
+        invalidateSessionState(state);
+      },
+    });
+  }
+
   async #executeAcpTurn(input: {
     readonly client: AcpClient;
     readonly state: SessionState;
@@ -568,66 +780,27 @@ export class GeminiAgentRuntime {
     quotaNotice?: string;
   }> {
     const { client, state } = input;
-    const trackingId = input.openCodeSessionID ?? state.agySessionId;
+    if (input.openCodeSessionID) {
+      state.trackingId = input.openCodeSessionID;
+    }
     let combinedText = "";
+    state.inFlight = true;
+    state.awaitingPermission = false;
+    state.activeTurn = {
+      openCodeSessionID: input.openCodeSessionID,
+      agent: input.agent,
+      onText: input.onText,
+      onReasoning: input.onReasoning,
+      onToolCall: input.onToolCall,
+      appendCombinedText: (delta) => {
+        combinedText += delta;
+      },
+    };
+    this.#attachSessionListener(client, state);
 
     if (state.lastMode) {
-      this.activity.observeMode(trackingId, state.lastMode);
+      this.activity.observeMode(state.trackingId, state.lastMode);
     }
-
-    client.listeners.set(state.agySessionId, {
-      onUpdate: (update: AcpSessionUpdate) => {
-        if (update.sessionUpdate === "usage_update" && typeof update.used === "number") {
-          state.usedTokens = update.used;
-          return;
-        }
-        if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
-          this.activity.observePlan(trackingId, update.entries);
-          return;
-        }
-        if (update.sessionUpdate === "current_mode_update") {
-          const modeId = update.currentModeId ?? update.modeId;
-          if (typeof modeId === "string" && modeId.trim()) {
-            state.lastMode = modeId.trim();
-            this.activity.observeMode(trackingId, state.lastMode);
-          }
-          return;
-        }
-        if (update.sessionUpdate === "config_options_update" && update.configOptions) {
-          const models = parseModelCatalog(
-            { configOptions: update.configOptions },
-            { geminiOnly: this.config.geminiOnly },
-          );
-          if (models.length > 0) this.#publishCatalog(models);
-          return;
-        }
-        if (update.sessionUpdate === "agent_message_chunk") {
-          const content = update.content as { type?: string; text?: string } | undefined;
-          if (content?.type === "text" && typeof content.text === "string") {
-            combinedText += content.text;
-            input.onText(content.text);
-          }
-          return;
-        }
-        if (update.sessionUpdate === "agent_thought_chunk") {
-          const content = update.content as { type?: string; text?: string } | undefined;
-          if (content?.type === "text" && typeof content.text === "string") {
-            input.onReasoning(content.text);
-          }
-          return;
-        }
-        if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-          const normalized = normalizeToolCallUpdate(update);
-          this.activity.observeToolCall(trackingId, normalized, update);
-          input.onToolCall(normalized);
-        }
-      },
-      onPermission: async (req: AcpPermissionRequest) =>
-        this.#handlePermission(req, input.openCodeSessionID, input.agent),
-      onExit: () => {
-        invalidateSessionState(state);
-      },
-    });
 
     const promptPromise = client.request<{
       stopReason?: string;
@@ -650,7 +823,7 @@ export class GeminiAgentRuntime {
         ? settleWithin(promptPromise, CANCEL_SETTLE_MS)
         : promptPromise);
 
-      this.activity.observeTurnFinished(trackingId, combinedText);
+      this.activity.observeTurnFinished(state.trackingId, combinedText);
 
       let quotaNotice: string | undefined;
       if (isQuotaLimitError(combinedText)) {
@@ -668,8 +841,10 @@ export class GeminiAgentRuntime {
       }
       throw error;
     } finally {
+      state.inFlight = false;
+      state.awaitingPermission = false;
+      state.activeTurn = undefined;
       input.signal?.removeEventListener("abort", onAbort);
-      client.listeners.delete(state.agySessionId);
     }
   }
 
@@ -813,9 +988,40 @@ export class GeminiAgentRuntime {
 
 function invalidateSessionState(state: SessionState): void {
   state.live = false;
+  state.inFlight = false;
+  state.awaitingPermission = false;
+  state.activeTurn = undefined;
   state.lastModel = undefined;
   state.lastThought = undefined;
   state.lastMode = undefined;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function rejectAfterTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function normalizeSteerKey(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function extractSingleTextBlock(blocks: readonly AcpContentBlock[]): string | undefined {
+  if (blocks.length !== 1) return undefined;
+  const only = blocks[0];
+  return only?.type === "text" ? only.text : undefined;
 }
 
 function storageKey(sessionKey: string): string {
