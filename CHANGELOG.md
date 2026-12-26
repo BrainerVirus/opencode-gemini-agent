@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-26
+
 ### Added
 - Initial ToS §6-compliant **Gemini Agent** (`gemini-agent`) provider for OpenCode V2 over unmodified `agy acp`.
 - `gemini_agent` delegation tool, `gemini_agent_usage` tool, and `/agy`, `/agy-usage`, `/agy-mode` slash commands.
