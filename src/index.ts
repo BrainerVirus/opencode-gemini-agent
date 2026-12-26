@@ -14,7 +14,7 @@ import {
 } from "./config.js";
 import { deriveLocalTitle } from "./history.js";
 import { isGeminiModelId } from "./protocol.js";
-import { GeminiAgentRuntime, type HostBridge } from "./sessions.js";
+import { GeminiAgentRuntime, type HostBridge, RUNTIME_ABI } from "./sessions.js";
 import type {
   AcpMcpServer,
   AntigravitySessionMode,
@@ -203,11 +203,25 @@ function isSchemaOrValidationError(error: unknown): boolean {
 }
 
 function extractPromptEventText(raw: unknown): string {
-  if (typeof raw === "string") return raw.trim();
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        return extractPromptEventText(JSON.parse(trimmed));
+      } catch {
+        return trimmed;
+      }
+    }
+    return trimmed;
+  }
   if (!raw || typeof raw !== "object") return "";
   const rec = raw as Record<string, unknown>;
   for (const key of ["text", "content", "message"]) {
     if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim();
+  }
+  if (rec.payload !== undefined) {
+    const nested = extractPromptEventText(rec.payload);
+    if (nested) return nested;
   }
   if (Array.isArray(rec.parts)) {
     const texts: string[] = [];
@@ -240,7 +254,7 @@ async function readPendingSteerText(
       ? items.find((item) => item?.id === inboxID || item?.inboxID === inboxID)
       : [...items].reverse().find((item) => item?.delivery !== "queue");
     if (!target) return "";
-    return extractPromptEventText(target.prompt ?? target.data ?? target);
+    return extractPromptEventText(target.payload ?? target.prompt ?? target.data ?? target);
   } catch {
     return "";
   }
@@ -249,7 +263,21 @@ async function readPendingSteerText(
 function getOrCreateRuntime(ctx: any, config: PluginConfig): GeminiAgentRuntime {
   const globalStore = globalThis as Record<symbol, GeminiAgentRuntime | undefined>;
   let runtime = globalStore[RUNTIME_SYMBOL];
-  if (!runtime) {
+  // Never reuse a stale runtime instance left on globalThis by an older plugin version
+  // across hot reloads inside a long-running OpenCode background server.
+  if (
+    !runtime ||
+    runtime.abiVersion !== RUNTIME_ABI ||
+    typeof runtime.setHost !== "function" ||
+    typeof runtime.steerActiveSession !== "function"
+  ) {
+    if (runtime && !runtime.busy && typeof runtime.close === "function") {
+      try {
+        runtime.close();
+      } catch {
+        // Ignore stale instance shutdown errors.
+      }
+    }
     runtime = new GeminiAgentRuntime({
       config,
       version: PLUGIN_VERSION,
@@ -624,6 +652,7 @@ export default Plugin.define({
             "credential.switched",
             "session.inbox.enqueued",
             "session.inbox.delivery.changed",
+            "session.inbox.updated",
           ],
           signal: abortEvents.signal,
         });
@@ -637,21 +666,27 @@ export default Plugin.define({
             }
           } else if (
             event.type === "session.inbox.enqueued" ||
-            event.type === "session.inbox.delivery.changed"
+            event.type === "session.inbox.delivery.changed" ||
+            event.type === "session.inbox.updated"
           ) {
-            const sessionID = typeof event.data?.sessionID === "string" ? event.data.sessionID : "";
-            const delivery =
-              typeof event.data?.delivery === "string" ? event.data.delivery : "steer";
+            const data = event.data ?? event.properties ?? {};
+            const sessionID =
+              typeof data.sessionID === "string"
+                ? data.sessionID
+                : typeof data.session_id === "string"
+                  ? data.session_id
+                  : "";
+            const delivery = typeof data.delivery === "string" ? data.delivery : "steer";
             if (!sessionID || delivery !== "steer" || !runtime.isSessionInFlight(sessionID)) {
               continue;
             }
             const inboxID =
-              typeof event.data?.inboxID === "string"
-                ? event.data.inboxID
-                : typeof event.data?.id === "string"
-                  ? event.data.id
+              typeof data.inboxID === "string"
+                ? data.inboxID
+                : typeof data.id === "string"
+                  ? data.id
                   : undefined;
-            let text = extractPromptEventText(event.data?.prompt ?? event.data);
+            let text = extractPromptEventText(data.payload ?? data.prompt ?? data);
             if (!text && typeof ctx.session?.inbox?.list === "function") {
               text = await readPendingSteerText(ctx.session.inbox, sessionID, inboxID);
             }

@@ -132,7 +132,10 @@ interface SessionState {
  * - Bridges `session/request_permission` to OpenCode's native `ctx.permission.assert`.
  * - Enriches 5h / weekly quota limits with official `agy usage --json` breakdowns.
  */
+export const RUNTIME_ABI = 2;
+
 export class GeminiAgentRuntime {
+  readonly abiVersion = RUNTIME_ABI;
   readonly usage: UsageReader;
   readonly activity: SessionActivityTracker;
   config: PluginConfig;
