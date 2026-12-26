@@ -1,0 +1,268 @@
+import { describe, expect, test } from "bun:test";
+import type { AcpClient, AcpSessionListener } from "../src/acp-client.js";
+import { AcpRpcError } from "../src/acp-client.js";
+import { DEFAULT_CONFIG } from "../src/config.js";
+import { GeminiAgentRuntime } from "../src/sessions.js";
+import { UsageReader } from "../src/usage.js";
+
+function createFakeAcpClient(
+  options: {
+    onPrompt?: (
+      params: Record<string, unknown>,
+      listener: AcpSessionListener | undefined,
+    ) => Promise<Record<string, unknown>>;
+  } = {},
+) {
+  const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const listeners = new Map<string, AcpSessionListener>();
+  const fake = {
+    running: true,
+    listeners,
+    initializeResult: {
+      agentInfo: { name: "Antigravity ACP Server", version: "1.6.4" },
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+      authMethods: [{ id: "oauth-personal" }],
+    },
+    async start() {
+      return this.initializeResult;
+    },
+    async request(method: string, params?: Record<string, unknown>) {
+      calls.push({ method, params });
+      if (method === "session/new") {
+        return {
+          sessionId: "agy-sess-1",
+          configOptions: [
+            {
+              id: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: [
+                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === "session/resume") {
+        return { sessionId: String(params?.sessionId ?? "agy-sess-1") };
+      }
+      if (method === "session/prompt") {
+        const sid = String(params?.sessionId ?? "");
+        const listener = listeners.get(sid);
+        if (options.onPrompt) return options.onPrompt(params ?? {}, listener);
+        listener?.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-1",
+          kind: "execute",
+          status: "in_progress",
+          rawInput: { CommandLine: "bun test" },
+        });
+        listener?.onUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-1",
+          kind: "execute",
+          status: "completed",
+          rawInput: { CommandLine: "bun test" },
+          rawOutput: { combinedOutput: "All passed", exitCode: 0 },
+        });
+        listener?.onUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Done!" },
+        });
+        return { stopReason: "end_turn", usage: { outputTokens: 12, thoughtTokens: 4 } };
+      }
+      return {};
+    },
+    notify(method: string, params?: Record<string, unknown>) {
+      calls.push({ method, params });
+    },
+    stop() {
+      this.running = false;
+    },
+  };
+  return { fake: fake as unknown as AcpClient, calls };
+}
+
+describe("GeminiAgentRuntime ToS compliance & T3 Code behaviors", () => {
+  test("refuses raw auxiliary inference requests (title, compaction, generate)", async () => {
+    const { fake } = createFakeAcpClient();
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "0.1.0",
+      createClient: () => fake,
+    });
+
+    await expect(
+      runtime.runProviderTurn({
+        kind: "compaction",
+        model: "gemini-4-neon",
+        prompt: [{ role: "user", content: "Summarize" }],
+        emit: () => {},
+      }),
+    ).rejects.toThrow(/ToS §6/);
+  });
+
+  test("never injects tool-disabling prompts, emits native tools as providerExecuted, and always binds model", async () => {
+    const { fake, calls } = createFakeAcpClient();
+    const emitted: Array<Record<string, unknown>> = [];
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "0.1.0",
+      createClient: () => fake,
+    });
+
+    await runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-1",
+      directory: "/tmp/project",
+      model: "gemini-4-neon",
+      thoughtLevel: "high",
+      prompt: [
+        { role: "system", content: "OpenCode system prompt that must NOT be forced onto agy" },
+        { role: "user", content: "Run tests" },
+      ],
+      emit: (part) => emitted.push(part),
+    });
+
+    const newCall = calls.find((c) => c.method === "session/new");
+    expect(newCall).toBeDefined();
+    // Never sends a systemPrompt.append forbidding built-in tools!
+    expect(newCall?.params?._meta).toBeUndefined();
+
+    // T3 Code resendCurrentValue fix: model is explicitly bound even when matching default.
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "session/set_config_option" &&
+          c.params?.configId === "model" &&
+          c.params?.value === "gemini-4-neon",
+      ),
+    ).toBe(true);
+
+    // Native tool calls are emitted with providerExecuted: true so OpenCode does not hijack the loop.
+    const toolCallPart = emitted.find((p) => p.type === "tool-call");
+    const toolResultPart = emitted.find((p) => p.type === "tool-result");
+    expect(toolCallPart?.providerExecuted).toBe(true);
+    expect(toolResultPart?.providerExecuted).toBe(true);
+
+    const textDeltas = emitted
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(textDeltas).toBe("Done!");
+  });
+
+  test("enriches 429 quota errors with 5h and weekly remaining usage so user/OpenCode can decide next steps", async () => {
+    const { fake } = createFakeAcpClient({
+      onPrompt: async () => {
+        throw new AcpRpcError({
+          code: 429,
+          message: "RESOURCE_EXHAUSTED: Five hour limit reached",
+        });
+      },
+    });
+    const usage = new UsageReader({
+      fetch: async () => ({
+        configured: true,
+        ok: true,
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models: Gemini 4 Neon",
+            buckets: [
+              {
+                id: "gemini-5h",
+                window: "5h",
+                remaining_fraction: 0,
+                reset_time: "2026-12-26T17:30:00Z",
+              },
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.75 },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Models: Claude Opus 5.5",
+            buckets: [
+              { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+            ],
+          },
+        ],
+      }),
+      now: () => Date.parse("2026-12-26T15:00:00Z"),
+    });
+
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "0.1.0",
+      createClient: () => fake,
+      usage,
+    });
+
+    let caughtMessage = "";
+    try {
+      await runtime.runProviderTurn({
+        kind: "primary",
+        sessionID: "oc-quota",
+        model: "gemini-4-neon",
+        prompt: [{ role: "user", content: "Hello" }],
+        emit: () => {},
+      });
+    } catch (error) {
+      caughtMessage = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(caughtMessage).toContain("RESOURCE_EXHAUSTED");
+    expect(caughtMessage).toContain("Antigravity Quota Status");
+    expect(caughtMessage).toContain("Gemini Models [active]");
+    expect(caughtMessage).toContain("5h: 0% left");
+    expect(caughtMessage).toContain("weekly: 75% left");
+    expect(caughtMessage).toContain("Claude and GPT models: 5h: 100% left");
+  });
+
+  test("bridges ACP permission requests to OpenCode's permission.assert", async () => {
+    let assertedAction = "";
+    let assertedResources: readonly string[] = [];
+    const { fake } = createFakeAcpClient({
+      onPrompt: async (_params, listener) => {
+        const optionId = await listener?.onPermission({
+          sessionId: "agy-sess-1",
+          toolCall: {
+            toolCallId: "perm-1",
+            kind: "edit",
+            title: "Edit src/app.ts",
+            locations: [{ path: "/repo/src/app.ts" }],
+          },
+          options: [
+            { optionId: "allow_1", kind: "allow_once", name: "Allow once" },
+            { optionId: "deny_1", kind: "reject_once", name: "Deny" },
+          ],
+        });
+        expect(optionId).toBe("allow_1");
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "0.1.0",
+      createClient: () => fake,
+      host: {
+        assertPermission: async (input) => {
+          assertedAction = input.action;
+          assertedResources = input.resources;
+        },
+      },
+    });
+
+    await runtime.runDelegatedTask({
+      prompt: "Update app.ts",
+      openCodeSessionID: "oc-perm",
+      directory: "/repo",
+    });
+
+    expect(assertedAction).toBe("edit");
+    expect(assertedResources).toEqual(["/repo/src/app.ts"]);
+  });
+});
