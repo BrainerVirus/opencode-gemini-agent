@@ -24,6 +24,7 @@
   },
   "files": [
     "dist/",
+    "gui/",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -39,7 +40,8 @@
     "./model": {
       "types": "./dist/model.d.ts",
       "import": "./dist/model.js"
-    }
+    },
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "publishConfig": {
     "access": "public",

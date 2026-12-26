@@ -49,9 +49,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          git checkout -- package.json 2>/dev/null || true
+          git checkout -- package.json gui/plugin.toml 2>/dev/null || true
           bun run scripts/sync-release-manifests.ts
-          if [[ -z "$(git status --porcelain -- package.json CHANGELOG.md)" ]]; then
+          if [[ -z "$(git status --porcelain -- package.json gui/plugin.toml CHANGELOG.md)" ]]; then
             echo "manifests already match the latest tag"
             exit 0
           fi
@@ -61,7 +61,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git checkout -b "${BRANCH}"
-          git add package.json CHANGELOG.md
+          git add package.json gui/plugin.toml CHANGELOG.md
           git commit -m "chore(release): sync manifests to v${VERSION}"
           git push -u origin "${BRANCH}"
           gh pr create \

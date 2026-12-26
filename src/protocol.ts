@@ -38,6 +38,8 @@ const SUBAGENT_TITLES = new Set([
   "Run invoke_subagent",
 ]);
 
+const SUBAGENT_NAMES = new Set(["invoke_subagent", "start_subagent"]);
+
 const SWARM_TITLE_PREFIXES = [
   "Running swarm",
   "Run swarm",
@@ -409,10 +411,16 @@ export function normalizeToolCallUpdate(update: AcpSessionUpdate): NormalizedToo
 
   const meta = asRecord(update._meta);
   const isMcp = meta?.is_mcp_tool_call === true;
-  const isSubagent = !isMcp && SUBAGENT_TITLES.has(title);
+  const rawNameLower = (update.name ?? "").trim().toLowerCase();
+  const isSubagent =
+    !isMcp &&
+    (SUBAGENT_NAMES.has(rawNameLower) ||
+      SUBAGENT_TITLES.has(title) ||
+      /\b(?:invoke_subagent|start_subagent)\b/i.test(title));
   const isSwarm =
     !isMcp &&
-    (asRecord(asRecord(meta?.antigravity)?.swarm) !== undefined ||
+    (rawNameLower === "swarm" ||
+      asRecord(asRecord(meta?.antigravity)?.swarm) !== undefined ||
       SWARM_TITLE_PREFIXES.some((prefix) => title.startsWith(prefix)));
 
   const name =

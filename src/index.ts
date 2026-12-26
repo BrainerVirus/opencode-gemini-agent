@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { Model, Plugin } from "@opencode/plugin";
+import { ACTIVITY_RPC } from "./activity.js";
 import {
   AGENT_HEADER,
   DIRECTORY_HEADER,
@@ -75,13 +76,28 @@ function buildHostBridge(ctx: any): HostBridge {
     assertPermission:
       typeof ctx.permission?.assert === "function"
         ? async (input) => {
-            await ctx.permission.assert({
+            const payload: Record<string, unknown> = {
               sessionID: input.sessionID,
-              agent: input.agent,
               action: input.action,
               resources: [...input.resources],
-              metadata: input.metadata,
-            });
+              ...(input.agent ? { agent: input.agent } : {}),
+              ...(input.metadata ? { metadata: input.metadata } : {}),
+            };
+            try {
+              await ctx.permission.assert(payload);
+            } catch (error) {
+              // If OpenCode rejected optional extra fields (agent/metadata) with a schema/type
+              // error rather than an actual permission denial, retry with the minimal payload.
+              if (isSchemaOrValidationError(error)) {
+                await ctx.permission.assert({
+                  sessionID: input.sessionID,
+                  action: input.action,
+                  resources: [...input.resources],
+                });
+                return;
+              }
+              throw error;
+            }
           }
         : undefined,
     askUserForm:
@@ -179,6 +195,13 @@ function buildHostBridge(ctx: any): HostBridge {
   };
 }
 
+function isSchemaOrValidationError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const rec = error as { name?: unknown; _tag?: unknown; message?: unknown };
+  const label = `${String(rec.name ?? "")} ${String(rec._tag ?? "")} ${String(rec.message ?? "")}`;
+  return /validation|schema|zod|unrecognized|unknown key|invalid_type|typeerror/i.test(label);
+}
+
 function getOrCreateRuntime(ctx: any, config: PluginConfig): GeminiAgentRuntime {
   const globalStore = globalThis as Record<symbol, GeminiAgentRuntime | undefined>;
   let runtime = globalStore[RUNTIME_SYMBOL];
@@ -191,6 +214,7 @@ function getOrCreateRuntime(ctx: any, config: PluginConfig): GeminiAgentRuntime 
     globalStore[RUNTIME_SYMBOL] = runtime;
   } else {
     runtime.config = config;
+    runtime.setHost(buildHostBridge(ctx));
   }
   clearTimeout(runtime.unloadingTimer);
   runtime.owners++;
@@ -288,7 +312,8 @@ export default Plugin.define({
       );
     }
 
-    // 3. Register OpenCode usage RPC (`provider-usage.gemini-agent`) backed by `agy usage --json`
+    // 3. Register OpenCode usage RPC (`provider-usage.gemini-agent`) & live activity RPC (`gemini-agent-activity`)
+    let unsubscribeActivity: (() => void) | undefined;
     if (typeof ctx.rpc?.register === "function") {
       await ctx.rpc.register(USAGE_RPC, {
         read: (input: { modelId?: string } | undefined, call: { signal?: AbortSignal }) =>
@@ -298,6 +323,17 @@ export default Plugin.define({
             signal: call?.signal,
           }),
       });
+
+      const activityReg = await ctx.rpc.register(ACTIVITY_RPC, {
+        read: async (input: { sessionId?: string } | undefined) =>
+          runtime.activity.read(input?.sessionId),
+      });
+
+      if (typeof activityReg?.events?.emit === "function") {
+        unsubscribeActivity = runtime.activity.subscribe((event) => {
+          void Promise.resolve(activityReg.events.emit("updated", event)).catch(() => {});
+        });
+      }
     }
 
     // 4. Register `gemini_agent` delegation tool + `gemini_agent_usage` tool + `/agy*` commands
@@ -528,6 +564,7 @@ export default Plugin.define({
 
     return async () => {
       unsubscribeCatalog();
+      unsubscribeActivity?.();
       abortEvents.abort();
       if (--runtime.owners > 0) return;
       runtime.unloadingTimer = setTimeout(() => {

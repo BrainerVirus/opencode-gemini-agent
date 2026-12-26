@@ -62,7 +62,7 @@ class GeminiAgentLanguageModel {
     }
 
     const headers = options.headers ?? {};
-    const kind = headers[KIND_HEADER] ?? "primary";
+    const kind = readHeader(headers, KIND_HEADER) ?? "primary";
     const abort = new AbortController();
     const signal = options.abortSignal
       ? AbortSignal.any([abort.signal, options.abortSignal])
@@ -77,9 +77,9 @@ class GeminiAgentLanguageModel {
         task = runtime
           .runProviderTurn({
             kind,
-            sessionID: headers[SESSION_HEADER],
-            directory: headers[DIRECTORY_HEADER],
-            agent: headers[AGENT_HEADER],
+            sessionID: readHeader(headers, SESSION_HEADER),
+            directory: readHeader(headers, DIRECTORY_HEADER),
+            agent: readHeader(headers, AGENT_HEADER),
             model: this.modelId,
             thoughtLevel: this.#thoughtLevel,
             prompt: options.prompt ?? [],
@@ -106,4 +106,13 @@ class GeminiAgentLanguageModel {
 
     return { stream };
   }
+}
+
+function readHeader(headers: Record<string, string | undefined>, name: string): string | undefined {
+  if (headers[name] !== undefined) return headers[name];
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lower && value !== undefined) return value;
+  }
+  return undefined;
 }

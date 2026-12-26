@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { AcpClient, AcpRpcError } from "./acp-client.js";
+import { SessionActivityTracker } from "./activity.js";
 import {
   filterDuplicateMcpServers,
   readProfileMcpNames,
@@ -27,6 +28,7 @@ import type {
   AcpContentBlock,
   AcpMcpServer,
   AcpPermissionRequest,
+  AcpSessionModeState,
   AcpSessionResult,
   AcpSessionUpdate,
   AntigravitySessionMode,
@@ -97,11 +99,11 @@ interface SessionState {
   agySessionId: string;
   directory: string;
   live: boolean;
+  modes?: AcpSessionModeState;
   lastModel?: string;
   lastThought?: string;
   lastMode?: string;
   usedTokens?: number;
-  running?: Promise<void>;
 }
 
 /**
@@ -114,12 +116,14 @@ interface SessionState {
  */
 export class GeminiAgentRuntime {
   readonly usage: UsageReader;
+  readonly activity: SessionActivityTracker;
   config: PluginConfig;
   readonly #version: string;
-  readonly #host: HostBridge;
+  #host: HostBridge;
   readonly #createClient: (cwd?: string) => AcpClient;
   #client: AcpClient | undefined;
   #sessions = new Map<string, SessionState>();
+  #sessionLocks = new Map<string, Promise<void>>();
   #activeTurns = 0;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #catalog: CatalogModelEntry[] = [];
@@ -140,6 +144,7 @@ export class GeminiAgentRuntime {
     this.#version = options.version;
     this.#host = options.host ?? {};
     this.usage = options.usage ?? new UsageReader({ config: options.config });
+    this.activity = new SessionActivityTracker();
     this.#createClient =
       options.createClient ??
       ((cwd?: string) =>
@@ -164,6 +169,10 @@ export class GeminiAgentRuntime {
 
   setMode(mode: AntigravitySessionMode): void {
     this.#sessionModeOverride = mode;
+  }
+
+  setHost(host: HostBridge): void {
+    this.#host = host;
   }
 
   onCatalogUpdate(listener: (models: CatalogModelEntry[]) => void): () => void {
@@ -222,26 +231,29 @@ export class GeminiAgentRuntime {
     this.#activeTurns++;
 
     try {
-      const client = await this.#ensureClient(directory);
-      const { state, isFresh } = await this.#acquireSession(client, sessionKey, directory);
-      await this.#applySessionConfig(client, state, {
-        model: request.model,
-        thoughtLevel: request.thoughtLevel,
-        mode: this.activeMode,
-      });
+      const { result, usedTokens } = await this.#withSessionLock(sessionKey, async () => {
+        const client = await this.#ensureClient(directory);
+        const { state, isFresh } = await this.#acquireSession(client, sessionKey, directory);
+        await this.#applySessionConfig(client, state, {
+          model: request.model,
+          thoughtLevel: request.thoughtLevel,
+          mode: this.activeMode,
+        });
 
-      const blocks = isFresh ? buildFreshSessionBlocks(messages) : latestUserBlocks(messages);
-      const result = await this.#executeAcpTurn({
-        client,
-        state,
-        blocks,
-        openCodeSessionID: request.sessionID,
-        agent: request.agent,
-        modelId: request.model,
-        signal: request.signal,
-        onText: (delta) => stream.text(delta),
-        onReasoning: (delta) => stream.reasoning(delta),
-        onToolCall: (tool) => stream.nativeTool(tool),
+        const blocks = isFresh ? buildFreshSessionBlocks(messages) : latestUserBlocks(messages);
+        const turnResult = await this.#executeAcpTurn({
+          client,
+          state,
+          blocks,
+          openCodeSessionID: request.sessionID,
+          agent: request.agent,
+          modelId: request.model,
+          signal: request.signal,
+          onText: (delta) => stream.text(delta),
+          onReasoning: (delta) => stream.reasoning(delta),
+          onToolCall: (tool) => stream.nativeTool(tool),
+        });
+        return { result: turnResult, usedTokens: state.usedTokens };
       });
 
       if (result.quotaNotice) {
@@ -259,7 +271,7 @@ export class GeminiAgentRuntime {
                 : "stop",
           raw: stopReason ?? "end_turn",
         },
-        buildUsageReport(state.usedTokens, result.usageTotals),
+        buildUsageReport(usedTokens, result.usageTotals),
       );
     } catch (error) {
       const enriched = await this.#enrichError(error, request.model);
@@ -283,43 +295,46 @@ export class GeminiAgentRuntime {
     this.#activeTurns++;
 
     try {
-      const client = await this.#ensureClient(directory);
-      const { state } = await this.#acquireSession(client, sessionKey, directory);
-      await this.#applySessionConfig(client, state, {
-        model: request.model,
-        thoughtLevel: request.thoughtLevel,
-        mode: request.mode ?? this.activeMode,
-      });
-
       let text = "";
       let reasoning = "";
       const toolsById = new Map<string, NormalizedToolCall>();
 
-      const result = await this.#executeAcpTurn({
-        client,
-        state,
-        blocks: [{ type: "text", text: request.prompt }],
-        openCodeSessionID: request.openCodeSessionID,
-        agent: request.agent,
-        modelId: request.model,
-        signal: request.signal,
-        onText: (delta) => {
-          text += delta;
-        },
-        onReasoning: (delta) => {
-          reasoning += delta;
-        },
-        onToolCall: (tool) => {
-          toolsById.set(tool.toolCallId, tool);
-          request.onProgress?.(`${tool.name}: ${tool.status}`);
-        },
+      const { result, agySessionId } = await this.#withSessionLock(sessionKey, async () => {
+        const client = await this.#ensureClient(directory);
+        const { state } = await this.#acquireSession(client, sessionKey, directory);
+        await this.#applySessionConfig(client, state, {
+          model: request.model,
+          thoughtLevel: request.thoughtLevel,
+          mode: request.mode ?? this.activeMode,
+        });
+
+        const turnResult = await this.#executeAcpTurn({
+          client,
+          state,
+          blocks: [{ type: "text", text: request.prompt }],
+          openCodeSessionID: request.openCodeSessionID,
+          agent: request.agent,
+          modelId: request.model,
+          signal: request.signal,
+          onText: (delta) => {
+            text += delta;
+          },
+          onReasoning: (delta) => {
+            reasoning += delta;
+          },
+          onToolCall: (tool) => {
+            toolsById.set(tool.toolCallId, tool);
+            request.onProgress?.(`${tool.name}: ${tool.status}`);
+          },
+        });
+        return { result: turnResult, agySessionId: state.agySessionId };
       });
 
       return {
         text: text.trim(),
         reasoning: reasoning.trim(),
         tools: [...toolsById.values()],
-        agySessionId: state.agySessionId,
+        agySessionId,
         ...(result.quotaNotice ? { quotaNotice: result.quotaNotice } : {}),
       };
     } catch (error) {
@@ -333,6 +348,7 @@ export class GeminiAgentRuntime {
   async deleteSession(sessionKey: string): Promise<void> {
     const state = this.#sessions.get(sessionKey);
     this.#sessions.delete(sessionKey);
+    this.activity.deleteSession(sessionKey);
     if (state?.live && this.#client?.running) {
       this.#client.listeners.delete(state.agySessionId);
       await this.#client
@@ -345,10 +361,11 @@ export class GeminiAgentRuntime {
   close(): void {
     clearTimeout(this.#idleTimer);
     clearTimeout(this.unloadingTimer);
-    for (const state of this.#sessions.values()) state.live = false;
+    for (const state of this.#sessions.values()) invalidateSessionState(state);
     this.#client?.stop();
     this.#client = undefined;
     this.usage.clear();
+    this.activity.clear();
   }
 
   async #ensureClient(cwd?: string): Promise<AcpClient> {
@@ -431,8 +448,10 @@ export class GeminiAgentRuntime {
           mcpServers,
           ...(meta ? { _meta: meta } : {}),
         });
+        invalidateSessionState(state);
         state.directory = directory;
         state.live = true;
+        state.modes = resumed.modes;
         this.#observeSessionCatalog(resumed);
         return { state, isFresh: false };
       } catch {
@@ -447,6 +466,7 @@ export class GeminiAgentRuntime {
       agySessionId: created.sessionId,
       directory,
       live: true,
+      modes: created.modes,
     };
     this.#sessions.set(sessionKey, freshState);
     await this.#host.storage
@@ -516,7 +536,7 @@ export class GeminiAgentRuntime {
     }
 
     if (desired.mode && state.lastMode !== desired.mode) {
-      const safeMode = resolveSessionMode(desired.mode, undefined);
+      const safeMode = resolveSessionMode(desired.mode, state.modes);
       await client
         .request("session/set_mode", {
           sessionId: state.agySessionId,
@@ -548,12 +568,29 @@ export class GeminiAgentRuntime {
     quotaNotice?: string;
   }> {
     const { client, state } = input;
+    const trackingId = input.openCodeSessionID ?? state.agySessionId;
     let combinedText = "";
+
+    if (state.lastMode) {
+      this.activity.observeMode(trackingId, state.lastMode);
+    }
 
     client.listeners.set(state.agySessionId, {
       onUpdate: (update: AcpSessionUpdate) => {
         if (update.sessionUpdate === "usage_update" && typeof update.used === "number") {
           state.usedTokens = update.used;
+          return;
+        }
+        if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
+          this.activity.observePlan(trackingId, update.entries);
+          return;
+        }
+        if (update.sessionUpdate === "current_mode_update") {
+          const modeId = update.currentModeId ?? update.modeId;
+          if (typeof modeId === "string" && modeId.trim()) {
+            state.lastMode = modeId.trim();
+            this.activity.observeMode(trackingId, state.lastMode);
+          }
           return;
         }
         if (update.sessionUpdate === "config_options_update" && update.configOptions) {
@@ -580,13 +617,15 @@ export class GeminiAgentRuntime {
           return;
         }
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-          input.onToolCall(normalizeToolCallUpdate(update));
+          const normalized = normalizeToolCallUpdate(update);
+          this.activity.observeToolCall(trackingId, normalized, update);
+          input.onToolCall(normalized);
         }
       },
       onPermission: async (req: AcpPermissionRequest) =>
         this.#handlePermission(req, input.openCodeSessionID, input.agent),
       onExit: () => {
-        state.live = false;
+        invalidateSessionState(state);
       },
     });
 
@@ -610,6 +649,8 @@ export class GeminiAgentRuntime {
       const response = await (aborted
         ? settleWithin(promptPromise, CANCEL_SETTLE_MS)
         : promptPromise);
+
+      this.activity.observeTurnFinished(trackingId, combinedText);
 
       let quotaNotice: string | undefined;
       if (isQuotaLimitError(combinedText)) {
@@ -744,12 +785,37 @@ export class GeminiAgentRuntime {
     if (this.#activeTurns > 0) return;
     this.#idleTimer = setTimeout(() => {
       if (this.#activeTurns > 0) return;
-      for (const state of this.#sessions.values()) state.live = false;
+      for (const state of this.#sessions.values()) invalidateSessionState(state);
       this.#client?.stop("Idle shutdown");
       this.#client = undefined;
     }, IDLE_SHUTDOWN_MS);
     this.#idleTimer.unref?.();
   }
+
+  async #withSessionLock<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#sessionLocks.get(sessionKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#sessionLocks.set(sessionKey, current);
+    await previous.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.#sessionLocks.get(sessionKey) === current) {
+        this.#sessionLocks.delete(sessionKey);
+      }
+    }
+  }
+}
+
+function invalidateSessionState(state: SessionState): void {
+  state.live = false;
+  state.lastModel = undefined;
+  state.lastThought = undefined;
+  state.lastMode = undefined;
 }
 
 function storageKey(sessionKey: string): string {
@@ -792,7 +858,7 @@ function buildUsageReport(
 function createStreamEmitter(write: (part: Record<string, unknown>) => void) {
   let open: { type: "text" | "reasoning"; id: string } | undefined;
   let counter = 0;
-  const startedTools = new Set<string>();
+  const startedTools = new Map<string, NormalizedToolCall>();
   const finishedTools = new Set<string>();
 
   const closeOpen = () => {
@@ -811,6 +877,22 @@ function createStreamEmitter(write: (part: Record<string, unknown>) => void) {
     write({ type: `${type}-delta`, id: open.id, delta });
   };
 
+  const isTerminalStatus = (status: string): boolean => {
+    const lower = status.toLowerCase();
+    return (
+      lower === "completed" ||
+      lower === "failed" ||
+      lower === "error" ||
+      lower === "cancelled" ||
+      lower === "canceled"
+    );
+  };
+
+  const isErrorStatus = (status: string): boolean => {
+    const lower = status.toLowerCase();
+    return lower === "failed" || lower === "error" || lower === "cancelled" || lower === "canceled";
+  };
+
   return {
     text: (delta: string) => emitDelta("text", delta),
     reasoning: (delta: string) => emitDelta("reasoning", delta),
@@ -820,7 +902,6 @@ function createStreamEmitter(write: (part: Record<string, unknown>) => void) {
      */
     nativeTool: (tool: NormalizedToolCall) => {
       if (!startedTools.has(tool.toolCallId)) {
-        startedTools.add(tool.toolCallId);
         closeOpen();
         write({
           type: "tool-call",
@@ -830,23 +911,34 @@ function createStreamEmitter(write: (part: Record<string, unknown>) => void) {
           providerExecuted: true,
         });
       }
-      if (
-        (tool.status === "completed" || tool.status === "failed") &&
-        !finishedTools.has(tool.toolCallId)
-      ) {
+      startedTools.set(tool.toolCallId, tool);
+      if (isTerminalStatus(tool.status) && !finishedTools.has(tool.toolCallId)) {
         finishedTools.add(tool.toolCallId);
         write({
           type: "tool-result",
           toolCallId: tool.toolCallId,
           toolName: tool.name,
           result: tool.outputText,
-          isError: tool.status === "failed",
+          isError: isErrorStatus(tool.status),
           providerExecuted: true,
         });
       }
     },
     finish: (finishReason: Record<string, unknown>, usage: Record<string, unknown>) => {
       closeOpen();
+      // Never leave a started tool call stuck spinning in OpenCode after turn completion.
+      for (const [toolCallId, tool] of startedTools.entries()) {
+        if (finishedTools.has(toolCallId)) continue;
+        finishedTools.add(toolCallId);
+        write({
+          type: "tool-result",
+          toolCallId,
+          toolName: tool.name,
+          result: tool.outputText || "Completed",
+          isError: isErrorStatus(tool.status),
+          providerExecuted: true,
+        });
+      }
       write({ type: "finish", finishReason, usage });
     },
   };

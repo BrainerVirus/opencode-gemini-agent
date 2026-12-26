@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 const PRODUCT_FILES = new Set(["package.json"]);
 
 export function isProductPath(file: string): boolean {
-  return PRODUCT_FILES.has(file) || file.startsWith("src/");
+  return PRODUCT_FILES.has(file) || file.startsWith("src/") || file.startsWith("gui/");
 }
 
 const runGit = (root: string, args: string[]): string =>

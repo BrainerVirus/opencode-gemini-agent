@@ -27,4 +27,11 @@ if (pkg.version === version) {
 
 pkg.version = version;
 writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
-console.log(`aligned package.json to ${tag}`);
+
+const tomlPath = join(ROOT, "gui", "plugin.toml");
+const toml = readFileSync(tomlPath, "utf8");
+const updatedToml = toml.replace(/^version\s*=\s*"[^"]*"/m, `version = "${version}"`);
+if (updatedToml !== toml) {
+  writeFileSync(tomlPath, updatedToml);
+}
+console.log(`aligned package.json and gui/plugin.toml to ${tag}`);

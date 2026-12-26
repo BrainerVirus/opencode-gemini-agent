@@ -140,6 +140,12 @@ export interface AcpPermissionRequest {
   };
 }
 
+export interface AcpPlanEntry {
+  readonly content?: string;
+  readonly status?: string;
+  readonly priority?: string;
+}
+
 export interface AcpSessionUpdate {
   readonly sessionUpdate: string;
   readonly toolCallId?: string;
@@ -153,6 +159,9 @@ export interface AcpSessionUpdate {
   readonly locations?: readonly { readonly path: string; readonly line?: number }[];
   readonly _meta?: Record<string, unknown>;
   readonly configOptions?: readonly AcpConfigOption[];
+  readonly entries?: readonly AcpPlanEntry[];
+  readonly currentModeId?: string;
+  readonly modeId?: string;
   readonly used?: number;
   readonly size?: number;
 }
@@ -222,6 +231,37 @@ export interface UsageSnapshot {
   readonly groups: readonly UsageGroup[];
   readonly message?: string;
   readonly fetchedAt: number;
+}
+
+export interface TrackedSubagent {
+  readonly id: string;
+  readonly toolCallId: string;
+  readonly conversationId?: string;
+  readonly role: string;
+  readonly typeName?: string;
+  readonly kind: "subagent" | "swarm";
+  readonly status: "running" | "completed" | "failed" | "cancelled";
+  readonly model?: string;
+  readonly promptPreview?: string;
+  readonly lastOutput: string;
+  readonly startedAt: number;
+  readonly updatedAt: number;
+  readonly completedAt: number | null;
+}
+
+export interface TrackedPlanEntry {
+  readonly content: string;
+  readonly status: "pending" | "in_progress" | "completed" | "failed" | "skipped";
+  readonly priority?: string;
+}
+
+export interface SessionActivitySnapshot {
+  readonly sessionId: string;
+  readonly mode?: string;
+  readonly subagents: readonly TrackedSubagent[];
+  readonly activeSubagentCount: number;
+  readonly plan: readonly TrackedPlanEntry[];
+  readonly updatedAt: number;
 }
 
 export interface NormalizedToolCall {

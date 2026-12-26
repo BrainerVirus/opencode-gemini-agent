@@ -3,6 +3,7 @@
 A ToS-compliant **Gemini Agent** plugin for **OpenCode V2** that runs Google's unmodified Antigravity CLI (`agy acp`) over the official [Agent Client Protocol (ACP)](https://antigravity.google/docs/ide/extensions/acp/), baking in the same compliance boundaries and Google-dev optimizations used in [T3 Code](https://github.com/pingdotgg/t3code).
 
 - **Listed as `Gemini Agent` in `/models`** (modeled after OpenCode's built-in `Claude Agent`).
+- **Native OpenCode Desktop Subagents & Live Plan Panel (`Ctrl+Cmd+G` / `/agy-agents`)** with an auto-hiding composer pill when Antigravity subagents are running (0% idle overhead, `capabilities = ["server-rpc"]` only).
 - **Also exposes `gemini_agent` + `gemini_agent_usage` tools and `/agy`, `/agy-usage`, `/agy-mode` commands** so any OpenCode model can delegate tasks to Antigravity or inspect remaining quota.
 - **Built-in 5-hour & weekly quota awareness** via official `agy usage --json` (surfaced in OpenCode's usage panel and automatically appended when hitting rolling limits).
 
@@ -82,8 +83,8 @@ Pass options either inline in `opencode.json` or in `~/.config/opencode/opencode
         "enableTool": true,
         "isolatedProfile": false,
         "geminiOnly": false,
-        "mode": "default",
-        "forwardMcpServers": false,
+        "mode": "auto",
+        "forwardMcpServers": true,
         "eagerMcpServers": [],
         "disableTelemetry": false,
         "sandbox": false,
@@ -101,8 +102,8 @@ Pass options either inline in `opencode.json` or in `~/.config/opencode/opencode
 | `isolatedProfile` | `false` | Reuse your existing local `agy` CLI sign-in & `~/.gemini` when `false`. Set `true` for a T3-Code-style isolated `--gemini-dir` profile with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and linked global rules/skills/MCP. |
 | `profileDir` | — | Custom directory when `isolatedProfile: true`. |
 | `geminiOnly` | `false` | Expose all models `agy acp` advertises for your account (matching `agy >= 1.5.1` and T3 Code). Set `true` to restrict strictly to Gemini models. |
-| `mode` | `"default"` | Antigravity ACP mode: `"default"`, `"accept-edits"`, `"auto"`, or `"plan"`. Can also be changed live with `/agy-mode`. |
-| `forwardMcpServers` | `false` | Opt-in additive forwarding of OpenCode's configured MCP servers over ACP `mcpServers` (deduplicated against `~/.gemini/config/mcp_config.json`, never disabling built-in `agy` tools). |
+| `mode` | `"auto"` | Antigravity ACP mode: `"auto"`, `"default"`, `"accept-edits"`, or `"plan"`. Can also be changed live with `/agy-mode`. |
+| `forwardMcpServers` | `true` | Additive forwarding of OpenCode's configured MCP servers over ACP `mcpServers` (deduplicated against `~/.gemini/config/mcp_config.json`, never disabling built-in `agy` tools). |
 | `eagerMcpServers` | `[]` | MCP server names passed via `_meta.antigravity.eagerMcpServers` on `agy >= 1.5.26`. |
 | `binaryPath` | auto | Explicit path to `agy` (auto-checks `AGY_PATH`, `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, `/usr/local/bin/agy`, `PATH`). |
 | `disableTelemetry` | `false` | Pass `--disable-telemetry` to `agy acp`. |

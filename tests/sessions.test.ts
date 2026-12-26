@@ -265,4 +265,144 @@ describe("GeminiAgentRuntime ToS compliance & T3 Code behaviors", () => {
     expect(assertedAction).toBe("edit");
     expect(assertedResources).toEqual(["/repo/src/app.ts"]);
   });
+
+  test("defaults to mode=auto, respects availableModes, and re-applies model/mode after ACP restart", async () => {
+    const clients: Array<{
+      calls: Array<{ method: string; params?: Record<string, unknown> }>;
+      fake: AcpClient;
+    }> = [];
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "1.0.1",
+      createClient: () => {
+        const entry = createFakeAcpClient();
+        clients.push(entry);
+        return entry.fake;
+      },
+    });
+
+    await runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-restart",
+      directory: "/tmp/project",
+      model: "gemini-4-neon",
+      thoughtLevel: "high",
+      prompt: [{ role: "user", content: "First turn" }],
+      emit: () => {},
+    });
+
+    expect(
+      clients[0]?.calls.some((c) => c.method === "session/set_mode" && c.params?.modeId === "auto"),
+    ).toBe(true);
+
+    // Simulate idle shutdown / ACP process restart
+    runtime.close();
+
+    await runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-restart",
+      directory: "/tmp/project",
+      model: "gemini-4-neon",
+      thoughtLevel: "high",
+      prompt: [{ role: "user", content: "Second turn after restart" }],
+      emit: () => {},
+    });
+
+    expect(clients.length).toBe(2);
+    expect(clients[1]?.calls.some((c) => c.method === "session/resume")).toBe(true);
+    expect(
+      clients[1]?.calls.some(
+        (c) =>
+          c.method === "session/set_config_option" &&
+          c.params?.configId === "model" &&
+          c.params?.value === "gemini-4-neon",
+      ),
+    ).toBe(true);
+    expect(
+      clients[1]?.calls.some((c) => c.method === "session/set_mode" && c.params?.modeId === "auto"),
+    ).toBe(true);
+  });
+
+  test("serializes concurrent turns on the same session without clobbering listeners", async () => {
+    const order: string[] = [];
+    let callCount = 0;
+    const { fake } = createFakeAcpClient({
+      onPrompt: async (_params, listener) => {
+        const num = ++callCount;
+        order.push(`start-${num}`);
+        await new Promise((r) => setTimeout(r, num === 1 ? 30 : 5));
+        listener?.onUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `reply-${num}` },
+        });
+        order.push(`end-${num}`);
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "1.0.1",
+      createClient: () => fake,
+    });
+
+    const [r1, r2] = await Promise.all([
+      runtime.runDelegatedTask({ prompt: "one", sessionKey: "same-sess", directory: "/tmp" }),
+      runtime.runDelegatedTask({ prompt: "two", sessionKey: "same-sess", directory: "/tmp" }),
+    ]);
+
+    expect(order).toEqual(["start-1", "end-1", "start-2", "end-2"]);
+    expect(r1.text).toBe("reply-1");
+    expect(r2.text).toBe("reply-2");
+  });
+
+  test("flushes unfinished/cancelled tool calls on finish and records plan + subagent activity", async () => {
+    const { fake } = createFakeAcpClient({
+      onPrompt: async (_params, listener) => {
+        listener?.onUpdate({
+          sessionUpdate: "plan",
+          entries: [{ content: "Check security", status: "in_progress" }],
+        });
+        listener?.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-open",
+          kind: "execute",
+          status: "in_progress",
+          rawInput: { CommandLine: "bun test" },
+        });
+        listener?.onUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-cancel",
+          kind: "execute",
+          status: "cancelled",
+          rawInput: { CommandLine: "sleep 10" },
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+
+    const emitted: Array<Record<string, unknown>> = [];
+    const runtime = new GeminiAgentRuntime({
+      config: DEFAULT_CONFIG,
+      version: "1.1.0",
+      createClient: () => fake,
+    });
+
+    await runtime.runProviderTurn({
+      kind: "primary",
+      sessionID: "oc-flush",
+      directory: "/tmp",
+      model: "gemini-4-neon",
+      prompt: [{ role: "user", content: "Run checks" }],
+      emit: (part) => emitted.push(part),
+    });
+
+    const results = emitted.filter((p) => p.type === "tool-result");
+    expect(results.some((r) => r.toolCallId === "tc-open")).toBe(true);
+    const cancelled = results.find((r) => r.toolCallId === "tc-cancel");
+    expect(cancelled?.isError).toBe(true);
+
+    const activity = runtime.activity.read("oc-flush");
+    expect(activity.sessions[0]?.plan[0]?.content).toBe("Check security");
+  });
 });

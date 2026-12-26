@@ -1,0 +1,17 @@
+id = "opencode-gemini-agent"
+name = "Gemini Agent"
+version = "1.0.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Native OpenCode Desktop side panel and auto-hiding composer pill for Antigravity subagents and live task plans"
+capabilities = ["server-rpc"]
+
+[[stores]]
+name = "show-subagent-pill"
+
+[[settings_search]]
+id = "show-subagent-pill"
+page = "plugins"
+title = "Show active Gemini subagents pill"
+description = "Show an auto-hiding pill above the prompt bar when Antigravity subagents are running"
+keywords = "gemini antigravity subagents agents swarm pill"

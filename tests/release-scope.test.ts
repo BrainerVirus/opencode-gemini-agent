@@ -3,8 +3,9 @@ import { isProductPath, subjectLevel } from "../scripts/analyze-release-scope.js
 import { cutKeepAChangelog } from "../scripts/cut-changelog.js";
 
 describe("release scope gating & changelog promotion", () => {
-  test("counts only product payload paths (src/ and package.json)", () => {
+  test("counts only product payload paths (src/, gui/, and package.json)", () => {
     expect(isProductPath("src/index.ts")).toBe(true);
+    expect(isProductPath("gui/init.ts")).toBe(true);
     expect(isProductPath("package.json")).toBe(true);
     expect(isProductPath("README.md")).toBe(false);
     expect(isProductPath("docs/tos-compliance.md")).toBe(false);
